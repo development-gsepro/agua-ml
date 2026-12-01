@@ -1,28 +1,8 @@
-from app.consumoAgua import cargar_setpoints
-import pandas as pd
+import pyodbc
 
-setpoint = cargar_setpoints()
+from app.shared.database.databaseMSSQL import get_connection
 
-registros = []
-
-for clave, valores in setpoint.items():
-
-    id_vbox, medidor = clave
-
-    registros.append({
-        "idVBox": id_vbox,
-        "Medidor": medidor,
-        "weekdaysValue": valores.weekdaysValue,
-        "weekendValue": valores.weekendValue,
-    })
-
-df = pd.DataFrame(registros)
-
-df.to_excel("setpoints.xlsx", index=False)
-
-print()
-print("==========================================")
-print("EXCEL GENERADO")
-print("==========================================")
-print(f"Registros: {len(df)}")
-print("Archivo: setpoints.xlsx")
+try:
+    get_connection()
+except pyodbc.Error as e:
+    print(e.args)

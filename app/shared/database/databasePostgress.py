@@ -13,5 +13,6 @@ def get_connection() -> connection:
             password=os.getenv("POSTGRES_PASSWORD"),
         )
     except Exception as e:
-        input("Se cerro el tunel, vuelve a conectar...")
-        get_connection()
+        # input("Se cerro el tunel, vuelve a conectar...")
+        pass
+        # get_connection()

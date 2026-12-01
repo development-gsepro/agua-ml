@@ -45,7 +45,7 @@ from .services.atipicos_positivos import (
 )
 from .utils.normalizacion import clave_consumo, clave_fila, clave_medidor, fecha_solo
 
-DIAS_HISTORICO = 1
+DIAS_HISTORICO = 6
 
 
 def _filas_existentes_simulacion(consumos: list[ConsumoAgua]) -> dict:
@@ -319,7 +319,7 @@ def clasificador(fec_ini: str, fec_fin: str) -> list[ConsumoAgua]:
     print(f"[2/7] ATÍPICO: {atipicos}")
     print(f"[2/7] Históricos (para clasificación): {len(historicos)}")
 
-    input("Presione ENTER para continuar | Insertar Postgresql...")
+    # input("Presione ENTER para continuar | Insertar Postgresql...")
 
     print("\n[3/7] INSERTANDO EN POSTGRESQL")
     registros_db = (
@@ -345,7 +345,7 @@ def clasificador(fec_ini: str, fec_fin: str) -> list[ConsumoAgua]:
 
     actualizador = ActualizadorTags()
     if claves_medidores:
-        input("Presione ENTER para continuar | Cargar historico...")
+        # input("Presione ENTER para continuar | Cargar historico...")
         print("\n[5/7] CARGANDO HISTÓRICO")
         fecha_inicio = datetime.strptime(fec_ini, "%Y-%m-%d").date()
         fecha_fin = datetime.strptime(fec_fin, "%Y-%m-%d").date()
@@ -425,7 +425,7 @@ def clasificador(fec_ini: str, fec_fin: str) -> list[ConsumoAgua]:
     gc.collect()
     print("[MEMORIA] Estructuras del clasificador normal liberadas.")
 
-    input("Presione ENTER para continuar | Evaluar atípicos...")
+    # input("Presione ENTER para continuar | Evaluar atípicos...")
     print("\n[7/7] EVALUANDO ATÍPICOS POSITIVOS")
     tags_positivos, ids_vacios, resultados_atipicos = (
         aplicar_modelo_atipicos_positivos(

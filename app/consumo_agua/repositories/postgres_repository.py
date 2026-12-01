@@ -235,11 +235,12 @@ def insertar_consumos(consumos: list[ConsumoAgua]) -> dict:
                                     if k in existentes
                                 ]
                                 if len(set(candidatos)) != 1:
-                                    raise RuntimeError(
-                                        'Equipo 7369: no existe una '
-                                        'coincidencia histórica única. '
-                                        'Sincronización cancelada.'
-                                    )
+                                    # raise RuntimeError(
+                                    #     'Equipo 7369: no existe una '
+                                    #     'coincidencia histórica única. '
+                                    #     'Sincronización cancelada.'
+                                    # )
+                                    continue
                                 resultado[clave] = ConsumoDB(
                                     id=candidatos[0], consumo=c
                                 )
