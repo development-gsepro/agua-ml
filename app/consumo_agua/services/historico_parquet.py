@@ -105,13 +105,40 @@ def _dataframe_a_consumos(df: pd.DataFrame) -> list[ConsumoAgua]:
 
     return resultado
 
-def leer_historico() -> pd.DataFrame:
+COLUMNAS_ENTRENAMIENTO = [
+    "idVBox", "Sucursal", "Area", "Fecha", "consumoTotal", "hora", "ConsumoHora",
+]
+
+
+def leer_historico(columns=None, filters=None) -> pd.DataFrame:
+    """Lee el parquet. ``columns``/``filters`` evitan cargar los ~10M de filas x 22
+    columnas (~5 GB en RAM) cuando solo se necesita una parte."""
     if not PARQUET_PATH.exists():
-        return pd.DataFrame(columns=COLUMNAS_CONSUMO)
-    df = pd.read_parquet(PARQUET_PATH)
+        return pd.DataFrame(columns=columns or COLUMNAS_CONSUMO)
+    df = pd.read_parquet(PARQUET_PATH, columns=columns, filters=filters)
     if "Fecha" in df.columns:
         df["Fecha"] = pd.to_datetime(df["Fecha"], errors="coerce")
     return df
+
+
+def leer_historico_entrenamiento() -> pd.DataFrame:
+    """Solo las 7 columnas del modelo, con ConsumoHora como float64.
+
+    El parquet guarda ConsumoHora/M2 como decimal128 y pandas los convierte a
+    objetos ``Decimal`` de Python (lento y con mucha memoria).
+    """
+    if not PARQUET_PATH.exists():
+        return pd.DataFrame(columns=COLUMNAS_ENTRENAMIENTO)
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    tabla = pq.read_table(PARQUET_PATH, columns=COLUMNAS_ENTRENAMIENTO)
+    idx = tabla.schema.get_field_index("ConsumoHora")
+    if pa.types.is_decimal(tabla.schema.field(idx).type):
+        tabla = tabla.set_column(
+            idx, "ConsumoHora", tabla["ConsumoHora"].cast(pa.float64())
+        )
+    return tabla.to_pandas(strings_to_categorical=True)
 
 
 def guardar_consultas(consumos: Iterable[ConsumoAgua], fechas_completas=None) -> None:
@@ -232,11 +259,16 @@ def obtener_consumos_con_cache(
     else:
         print(f"[CACHE] {len(fechas)}/{len(fechas)} días disponibles en Parquet.")
 
-    historico = leer_historico()
+    # Solo las fechas pedidas (el parquet esta ordenado por Fecha, por lo que
+    # pyarrow descarta row groups completos) en vez de cargar todo el histórico.
+    fechas_normalizadas = pd.to_datetime(fechas)
+    historico = leer_historico(filters=[
+        ("Fecha", ">=", fechas_normalizadas.min().to_pydatetime()),
+        ("Fecha", "<", (fechas_normalizadas.max() + timedelta(days=1)).to_pydatetime()),
+    ])
     if historico.empty:
         return []
 
-    fechas_normalizadas = pd.to_datetime(fechas)
     mascara = historico["Fecha"].dt.normalize().isin(fechas_normalizadas)
     seleccionado = historico.loc[mascara].copy()
 

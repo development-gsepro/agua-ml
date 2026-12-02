@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 import csv
 import pickle
 from pathlib import Path
@@ -67,7 +67,36 @@ def _clave_base(id_vbox: object, sucursal: object, area: object) -> tuple[int, s
 
 
 def _fecha_iso(valor: object) -> str:
+    # datetime/date nativos: evita crear un pd.Timestamp por fila (~20x mas rapido).
+    if isinstance(valor, (datetime, date)):
+        return valor.date().isoformat() if isinstance(valor, datetime) else valor.isoformat()
     return pd.Timestamp(valor).normalize().date().isoformat()
+
+
+def _arrays_perfil(perfil) -> tuple[np.ndarray, np.ndarray]:
+    """(valores, fechas) del perfil como arrays; se calculan una vez por perfil."""
+    cache = getattr(perfil, "_arr", None)
+    if cache is None:
+        obs = perfil.observaciones
+        cache = (
+            np.fromiter((o[0] for o in obs), dtype=float, count=len(obs)),
+            np.array([o[1] for o in obs], dtype=object),
+        )
+        _CACHE_ARR[id(perfil)] = (perfil, cache)
+    return cache
+
+
+_CACHE_ARR: dict = {}
+
+
+def _referencia(perfil, fecha_actual: str) -> np.ndarray:
+    """Valores del perfil excluyendo la fecha evaluada (igual que antes, vectorizado)."""
+    hit = _CACHE_ARR.get(id(perfil))
+    if hit is None or hit[0] is not perfil:
+        _arrays_perfil(perfil)
+        hit = _CACHE_ARR[id(perfil)]
+    vals, fechas = hit[1]
+    return vals[fechas != fecha_actual]
 
 
 @dataclass(slots=True)
@@ -190,7 +219,7 @@ class ModeloAtipicosPositivos:
                 + ", ".join(sorted(faltantes))
             )
 
-        trabajo = df.copy()
+        trabajo = df[sorted(requerido)].copy()
         trabajo["Fecha"] = pd.to_datetime(trabajo["Fecha"], errors="coerce")
         trabajo["idVBox"] = pd.to_numeric(trabajo["idVBox"], errors="coerce")
         trabajo["consumoTotal"] = pd.to_numeric(
@@ -202,13 +231,25 @@ class ModeloAtipicosPositivos:
         )
         trabajo = trabajo.dropna(subset=["Fecha", "idVBox", "hora"])
 
-        trabajo["sucursal_norm"] = trabajo["Sucursal"].map(normalizar_grupo)
-        trabajo["area_norm"] = trabajo["Area"].map(normalizar_grupo)
+        def _norm_unicos(serie):
+            # Normaliza solo los valores distintos (miles) y no los millones de filas.
+            # Categorías con orden léxico: ordena igual que strings y usa ~50x menos RAM.
+            uniq = serie.drop_duplicates()
+            tabla = {u: normalizar_grupo(u) for u in uniq}
+            cats = sorted(set(tabla.values()))
+            codigos = pd.Categorical(
+                serie.map(tabla).to_numpy(dtype=object), categories=cats, ordered=True
+            )
+            return pd.Series(codigos, index=serie.index)
+
+        trabajo["sucursal_norm"] = _norm_unicos(trabajo["Sucursal"])
+        trabajo["area_norm"] = _norm_unicos(trabajo["Area"])
+        virtual = trabajo["Area"].map({u: es_medidor_virtual(u) for u in trabajo["Area"].drop_duplicates()})
         trabajo = trabajo[
             trabajo["sucursal_norm"].ne("")
             & trabajo["area_norm"].ne("")
-            & ~trabajo["Area"].map(es_medidor_virtual)
-        ].copy()
+            & ~virtual.astype(bool)
+        ].drop(columns=["Sucursal", "Area"])
 
         trabajo["idVBox"] = trabajo["idVBox"].astype(int)
         trabajo["hora"] = trabajo["hora"].astype(int)
@@ -279,194 +320,68 @@ class ModeloAtipicosPositivos:
             observaciones=obs,
         )
 
+    @staticmethod
+    def _preparar(df: pd.DataFrame, orden: list[str], dedup: list[str], valor: str) -> pd.DataFrame:
+        """Ordena (estable), deduplica (keep=first) y filtra valores > 0 UNA sola vez."""
+        d = df.sort_values(orden, kind="stable").drop_duplicates(subset=dedup, keep="first")
+        v = d[valor].to_numpy(dtype=float)
+        d = d[np.isfinite(v) & (v > 0)]
+        return d
+
+    def _perfiles(self, d: pd.DataFrame, claves: list[str], valor: str):
+        """Itera grupos ya ordenados por fecha sin sort/drop_duplicates por grupo."""
+        vals = d[valor].to_numpy(dtype=float)
+        fechas = d["fecha_dia"].dt.strftime("%Y-%m-%d").to_numpy()
+        for clave, idx in d.groupby(claves, sort=False, dropna=False, observed=True).indices.items():
+            if len(idx) < self.min_muestras:
+                continue
+            v = vals[idx]
+            yield clave, v, tuple(zip(v.tolist(), fechas[idx].tolist())), self._estadisticas(v)
+
     def entrenar(self, df: pd.DataFrame) -> "ModeloAtipicosPositivos":
+        _CACHE_ARR.clear()  # libera referencias a perfiles de modelos anteriores
         trabajo = self._normalizar_df(df)
+        K = ["idVBox", "sucursal_norm", "area_norm"]
 
-        diarios: dict[tuple[int, str, str], PerfilDiario] = {}
-        for raw_clave, grupo in trabajo.groupby(
-            ["idVBox", "sucursal_norm", "area_norm"], sort=True, dropna=False
-        ):
-            clave = (int(raw_clave[0]), str(raw_clave[1]), str(raw_clave[2]))
-            validos = (
-                grupo.sort_values(["fecha_dia", "hora"], kind="stable")
-                .drop_duplicates(subset=["fecha_dia"], keep="first")
-            )
-            validos = validos[
-                np.isfinite(validos["consumoTotal"]) & (validos["consumoTotal"] > 0)
-            ]
-            if len(validos) >= self.min_muestras:
-                diarios[clave] = self._perfil_diario(clave, grupo)
+        diarios = {}
+        d = self._preparar(trabajo, K + ["fecha_dia", "hora"], K + ["fecha_dia"], "consumoTotal")
+        for c, v, obs, (med, mad, q1, q3, lim) in self._perfiles(d, K, "consumoTotal"):
+            clave = (int(c[0]), str(c[1]), str(c[2]))
+            diarios[clave] = PerfilDiario(clave[0], clave[1], clave[2], len(v), med, mad, q1, q3, lim, obs)
 
-        horarios: dict[tuple[int, str, str, int], PerfilHorario] = {}
-        for raw_clave, grupo in trabajo.groupby(
-            ["idVBox", "sucursal_norm", "area_norm", "hora"],
-            sort=True,
-            dropna=False,
-        ):
-            clave = (
-                int(raw_clave[0]),
-                str(raw_clave[1]),
-                str(raw_clave[2]),
-                int(raw_clave[3]),
-            )
-            validos = (
-                grupo.sort_values(["fecha_dia"], kind="stable")
-                .drop_duplicates(subset=["fecha_dia"], keep="first")
-            )
-            validos = validos[
-                np.isfinite(validos["ConsumoHora"])
-                & (validos["ConsumoHora"] > 0)
-            ]
-            if len(validos) >= self.min_muestras:
-                horarios[clave] = self._perfil_horario(clave, grupo)
+        horarios = {}
+        KH = K + ["hora"]
+        d = self._preparar(trabajo, KH + ["fecha_dia"], KH + ["fecha_dia"], "ConsumoHora")
+        for c, v, obs, (med, mad, q1, q3, lim) in self._perfiles(d, KH, "ConsumoHora"):
+            clave = (int(c[0]), str(c[1]), str(c[2]), int(c[3]))
+            horarios[clave] = PerfilHorario(clave[0], clave[1], clave[2], clave[3], len(v), med, mad, q1, q3, lim, obs)
 
-        # --------------------------------------------------------------
-        # Validación adicional por SUCURSAL.
-        #
-        # consumoTotal está repetido en cada fila horaria, por eso para
-        # sucursal/día primero tomamos una sola observación por Area y fecha
-        # y después sumamos todas las áreas físicas de la sucursal.
-        # --------------------------------------------------------------
-        sucursal_diarios: dict[tuple[int, str], PerfilDiario] = {}
-
-        for raw_clave, grupo in trabajo.groupby(
-            ["idVBox", "sucursal_norm"],
-            sort=True,
-            dropna=False,
-        ):
-            por_area_dia = (
-                grupo.sort_values(
-                    ["fecha_dia", "area_norm", "hora"],
-                    kind="stable",
-                )
-                .drop_duplicates(
-                    subset=["fecha_dia", "area_norm"],
-                    keep="first",
-                )
-            )
-
-            por_area_dia = por_area_dia[
-                np.isfinite(por_area_dia["consumoTotal"])
-                & (por_area_dia["consumoTotal"] > 0)
-            ]
-
-            por_dia = (
-                por_area_dia
-                .groupby("fecha_dia", as_index=False)["consumoTotal"]
-                .sum()
-                .sort_values("fecha_dia", kind="stable")
-            )
-
-            por_dia = por_dia[
-                np.isfinite(por_dia["consumoTotal"])
-                & (por_dia["consumoTotal"] > 0)
-            ]
-
-            if len(por_dia) >= self.min_muestras:
-                valores = por_dia["consumoTotal"].to_numpy(dtype=float)
-                mediana, mad, q1, q3, limite = self._estadisticas(valores)
-
-                clave_sucursal = (
-                    int(raw_clave[0]),
-                    str(raw_clave[1]),
-                )
-
-                sucursal_diarios[clave_sucursal] = PerfilDiario(
-                    id_vbox=clave_sucursal[0],
-                    sucursal=clave_sucursal[1],
-                    area="",
-                    n=len(valores),
-                    mediana=mediana,
-                    mad=mad,
-                    q1=q1,
-                    q3=q3,
-                    limite_superior=limite,
-                    observaciones=tuple(
-                        (
-                            float(f.consumoTotal),
-                            _fecha_iso(f.fecha_dia),
-                        )
-                        for f in por_dia.itertuples(index=False)
-                    ),
-                )
-
-        sucursal_horarios: dict[tuple[int, str, int], PerfilHorario] = {}
-
-        por_area_hora = (
-            trabajo.sort_values(
-                ["idVBox", "sucursal_norm", "fecha_dia", "hora", "area_norm"],
-                kind="stable",
-            )
-            .drop_duplicates(
-                subset=[
-                    "idVBox",
-                    "sucursal_norm",
-                    "fecha_dia",
-                    "hora",
-                    "area_norm",
-                ],
-                keep="first",
-            )
+        # Sucursal/dia: una observacion por area y fecha, luego suma de areas.
+        sucursal_diarios = {}
+        KS = ["idVBox", "sucursal_norm"]
+        d = self._preparar(
+            trabajo, KS + ["fecha_dia", "area_norm", "hora"],
+            KS + ["fecha_dia", "area_norm"], "consumoTotal",
         )
+        d = d.groupby(KS + ["fecha_dia"], as_index=False, sort=True, observed=True)["consumoTotal"].sum()
+        d = d[np.isfinite(d["consumoTotal"]) & (d["consumoTotal"] > 0)]
+        for c, v, obs, (med, mad, q1, q3, lim) in self._perfiles(d, KS, "consumoTotal"):
+            clave = (int(c[0]), str(c[1]))
+            sucursal_diarios[clave] = PerfilDiario(clave[0], clave[1], "", len(v), med, mad, q1, q3, lim, obs)
 
-        por_area_hora = por_area_hora[
-            np.isfinite(por_area_hora["ConsumoHora"])
-            & (por_area_hora["ConsumoHora"] > 0)
-        ]
-
-        por_sucursal_hora = (
-            por_area_hora
-            .groupby(
-                ["idVBox", "sucursal_norm", "fecha_dia", "hora"],
-                as_index=False,
-            )["ConsumoHora"]
-            .sum()
+        # Sucursal/hora: una obs por area, suma de areas, perfil por hora.
+        sucursal_horarios = {}
+        d = self._preparar(
+            trabajo, KS + ["fecha_dia", "hora", "area_norm"],
+            KS + ["fecha_dia", "hora", "area_norm"], "ConsumoHora",
         )
-
-        for raw_clave, grupo in por_sucursal_hora.groupby(
-            ["idVBox", "sucursal_norm", "hora"],
-            sort=True,
-            dropna=False,
-        ):
-            grupo = (
-                grupo.sort_values(["fecha_dia"], kind="stable")
-                .drop_duplicates(subset=["fecha_dia"], keep="first")
-            )
-
-            grupo = grupo[
-                np.isfinite(grupo["ConsumoHora"])
-                & (grupo["ConsumoHora"] > 0)
-            ]
-
-            if len(grupo) >= self.min_muestras:
-                valores = grupo["ConsumoHora"].to_numpy(dtype=float)
-                mediana, mad, q1, q3, limite = self._estadisticas(valores)
-
-                clave_sucursal = (
-                    int(raw_clave[0]),
-                    str(raw_clave[1]),
-                    int(raw_clave[2]),
-                )
-
-                sucursal_horarios[clave_sucursal] = PerfilHorario(
-                    id_vbox=clave_sucursal[0],
-                    sucursal=clave_sucursal[1],
-                    area="",
-                    hora=clave_sucursal[2],
-                    n=len(valores),
-                    mediana=mediana,
-                    mad=mad,
-                    q1=q1,
-                    q3=q3,
-                    limite_superior=limite,
-                    observaciones=tuple(
-                        (
-                            float(f.ConsumoHora),
-                            _fecha_iso(f.fecha_dia),
-                        )
-                        for f in grupo.itertuples(index=False)
-                    ),
-                )
+        d = d.groupby(KS + ["fecha_dia", "hora"], as_index=False, sort=True, observed=True)["ConsumoHora"].sum()
+        d = d[np.isfinite(d["ConsumoHora"]) & (d["ConsumoHora"] > 0)]
+        KSH = KS + ["hora"]
+        d = d.sort_values(KSH + ["fecha_dia"], kind="stable")
+        for c, v, obs, (med, mad, q1, q3, lim) in self._perfiles(d, KSH, "ConsumoHora"):
+            clave = (int(c[0]), str(c[1]), int(c[2]))
+            sucursal_horarios[clave] = PerfilHorario(clave[0], clave[1], "", clave[2], len(v), med, mad, q1, q3, lim, obs)
 
         self.perfiles_diarios = diarios
         self.perfiles_horarios = horarios
@@ -509,11 +424,7 @@ class ModeloAtipicosPositivos:
             return False, None, None, 0, None, 0, None, None
 
         fecha_actual = _fecha_iso(consumo.Fecha)
-        referencia = [
-            v
-            for v, fecha in perfil.observaciones
-            if fecha != fecha_actual
-        ]
+        referencia = _referencia(perfil, fecha_actual)
         referencia = np.asarray(referencia, dtype=float)
         referencia = referencia[
             np.isfinite(referencia) & (referencia > 0)
@@ -594,11 +505,7 @@ class ModeloAtipicosPositivos:
             return False, None, 0, None, 0, None
 
         fecha_actual = _fecha_iso(consumo.Fecha)
-        referencia = [
-            v
-            for v, fecha in perfil.observaciones
-            if fecha != fecha_actual
-        ]
+        referencia = _referencia(perfil, fecha_actual)
         referencia = np.asarray(referencia, dtype=float)
         referencia = referencia[np.isfinite(referencia)]
         referencia.sort()
@@ -640,11 +547,7 @@ class ModeloAtipicosPositivos:
 
         fecha_actual = _fecha_iso(consumo.Fecha)
         referencia = np.asarray(
-            [
-                v
-                for v, fecha in perfil.observaciones
-                if fecha != fecha_actual
-            ],
+            _referencia(perfil, fecha_actual),
             dtype=float,
         )
         referencia = referencia[np.isfinite(referencia)]
@@ -674,11 +577,7 @@ class ModeloAtipicosPositivos:
 
         fecha_actual = _fecha_iso(consumo.Fecha)
         referencia = np.asarray(
-            [
-                v
-                for v, fecha in perfil.observaciones
-                if fecha != fecha_actual
-            ],
+            _referencia(perfil, fecha_actual),
             dtype=float,
         )
         referencia = referencia[np.isfinite(referencia)]

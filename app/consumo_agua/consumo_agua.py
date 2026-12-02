@@ -35,7 +35,11 @@ from .services.consumo_service import (
     ejecutar_por_dia,
     verificar_sincronizacion,
 )
-from .services.historico_parquet import obtener_consumos_con_cache, leer_historico
+from .services.historico_parquet import (
+    PARQUET_PATH,
+    leer_historico_entrenamiento,
+    obtener_consumos_con_cache,
+)
 from .services.atipicos_positivos import (
     MODEL_PATH,
     ModeloAtipicosPositivos,
@@ -257,6 +261,18 @@ def validar_reglas_finales(consumos: list[ConsumoAgua]) -> dict[str, int]:
 
     return errores
 
+_CACHE_MODELO: dict = {}
+
+
+def _firma_historico():
+    """(mtime, tamaño) del parquet; cambia cada vez que se guardan días nuevos."""
+    try:
+        st = PARQUET_PATH.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
 def clasificador(fec_ini: str, fec_fin: str) -> list[ConsumoAgua]:
     inicio_total = time.perf_counter()
     solo_simular = os.environ.get('AGUA_MODO_SIMULACION') == '1'
@@ -283,13 +299,28 @@ def clasificador(fec_ini: str, fec_fin: str) -> list[ConsumoAgua]:
     print(f'[PROTECCIÓN TAGS] Medidores protegidos: {len(grupos_protegidos)}; '
           f'filas sin reclasificar: {len(consumos) - len(consumos_clasificables)}')
     print("\n[ENTRENAMIENTO] ENTRENANDO IA DE ATÍPICOS POSITIVOS")
-    df_entrenamiento = leer_historico()
-    if df_entrenamiento.empty:
-        print("[ENTRENAMIENTO] Sin histórico disponible; se crea modelo vacío.")
-    # Entrenar en memoria; NO sobrescribir el PKL hasta que el COMMIT funcione.
-    modelo_atipicos = ModeloAtipicosPositivos().entrenar(df_entrenamiento)
-    del df_entrenamiento
-    gc.collect()
+    # Si el parquet no cambió desde el último entrenamiento de ESTE proceso, los datos
+    # de entrenamiento son idénticos: se reutiliza el modelo en vez de recalcularlo
+    # (en el backfill del cronjob se llamaba ~38 veces con el mismo histórico).
+    firma = _firma_historico()
+    if firma is not None and _CACHE_MODELO.get("firma") == firma:
+        modelo_atipicos = _CACHE_MODELO["modelo"]
+        print("[ENTRENAMIENTO] Histórico sin cambios; se reutiliza el modelo ya entrenado.")
+    else:
+        t0 = time.perf_counter()
+        df_entrenamiento = leer_historico_entrenamiento()
+        print(f"[ENTRENAMIENTO] Histórico leído: {len(df_entrenamiento):,} filas "
+              f"({time.perf_counter() - t0:.1f}s)")
+        if df_entrenamiento.empty:
+            print("[ENTRENAMIENTO] Sin histórico disponible; se crea modelo vacío.")
+        # Entrenar en memoria; NO sobrescribir el PKL hasta que el COMMIT funcione.
+        t1 = time.perf_counter()
+        modelo_atipicos = ModeloAtipicosPositivos().entrenar(df_entrenamiento)
+        print(f"[ENTRENAMIENTO] Perfiles calculados ({time.perf_counter() - t1:.1f}s)")
+        del df_entrenamiento
+        gc.collect()
+        _CACHE_MODELO["firma"] = firma
+        _CACHE_MODELO["modelo"] = modelo_atipicos
     print(
         f"[ENTRENAMIENTO] Modelo calculado en memoria; PKL sin cambios | "
         f"perfiles diarios: {len(modelo_atipicos.perfiles_diarios)} | "
@@ -340,19 +371,34 @@ def clasificador(fec_ini: str, fec_fin: str) -> list[ConsumoAgua]:
     for consumo in historicos:
         clave = clave_medidor(consumo.idVBox, consumo.Area)
         grupos.setdefault(clave, []).append(consumo)
+    
+    # Todos los medidores físicos necesitan histórico,
+    # incluso cuando su consumo actual es cero u offline.
+    claves_medidores_historico = {
+        clave_medidor(c.idVBox, c.Area)
+        for c in consumos_clasificables
+        if not es_medidor_virtual(c.Area)
+    }
+
+    # Solo los medidores con consumo positivo entran
+    # en las reglas de clasificación diaria.
     claves_medidores = set(grupos.keys())
+
     print(f"[4/7] Medidores a clasificar: {len(claves_medidores)}")
 
     actualizador = ActualizadorTags()
-    if claves_medidores:
+    if claves_medidores_historico:
         # input("Presione ENTER para continuar | Cargar historico...")
         print("\n[5/7] CARGANDO HISTÓRICO")
         fecha_inicio = datetime.strptime(fec_ini, "%Y-%m-%d").date()
         fecha_fin = datetime.strptime(fec_fin, "%Y-%m-%d").date()
         historico_inicio = fecha_inicio - timedelta(days=DIAS_HISTORICO)
         historico = obtener_historico_postgres(
-            claves_medidores, historico_inicio, fecha_fin
+            claves_medidores_historico,
+            historico_inicio,
+            fecha_fin
         )
+
         # IMPORTANTE: los registros antiguos almacenan setpoint_agua=0;
         # calcular su umbral usando los setpoints MSSQL y la fecha de cada día.
         aplicar_setpoints([r.consumo for r in historico.values()], setpoints)
@@ -417,7 +463,7 @@ def clasificador(fec_ini: str, fec_fin: str) -> list[ConsumoAgua]:
 
     # Estas estructuras ya no se necesitan para atípicos positivos y pueden
     # ocupar varios GB durante una ejecución mensual.
-    if claves_medidores:
+    if claves_medidores_historico:
         del historico
         del historico_por_medidor
         del grupos_todos
